@@ -127,7 +127,7 @@ class TestCSVExtractor:
         assert docs[0].page_content == "id: source-1;body: hello"
         assert attempted_encodings == [None, "bad", "utf-8"]
 
-    def test_extract_autodetect_encoding_all_attempts_fail_returns_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_extract_autodetect_encoding_all_attempts_fail_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         extractor = CSVExtractor("dummy.csv", autodetect_encoding=True)
 
         def always_raise[**P](*args: P.args, **kwargs: P.kwargs) -> None:
@@ -136,7 +136,31 @@ class TestCSVExtractor:
         monkeypatch.setattr("builtins.open", always_raise)
         monkeypatch.setattr(csv_module, "detect_file_encodings", lambda _: [SimpleNamespace(encoding="bad")])
 
-        assert extractor.extract() == []
+        with pytest.raises(RuntimeError, match="all detected encodings failed"):
+            extractor.extract()
+
+    def test_extract_raises_when_all_detected_encodings_fail(self, tmp_path: Path) -> None:
+        # >1MB ASCII head makes detection sample as ASCII while the GBK tail cannot be decoded with it.
+        file_path = tmp_path / "mixed.csv"
+        head = ("# Documentation\n\nThis is a long English document. " * 30000).encode("ascii")
+        tail = "\n\n附录：中文说明，北京今天晴天。\n".encode("gbk")
+        file_path.write_bytes(head + tail)
+        assert file_path.stat().st_size > 1024 * 1024
+
+        extractor = CSVExtractor(str(file_path), encoding="utf-8", autodetect_encoding=True)
+
+        with pytest.raises(RuntimeError, match="all detected encodings failed"):
+            extractor.extract()
+
+    def test_extract_autodetects_gbk_file(self, tmp_path: Path) -> None:
+        file_path = tmp_path / "chinese.csv"
+        content = "编号,正文\n" + "".join(f"{i},这是第{i}行中文内容\n" for i in range(200))
+        file_path.write_bytes(content.encode("gbk"))
+
+        docs = CSVExtractor(str(file_path), encoding="utf-8", autodetect_encoding=True).extract()
+
+        assert len(docs) == 200
+        assert docs[0].page_content == "编号: 0;正文: 这是第0行中文内容"
 
     def test_read_from_file_re_raises_csv_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         extractor = CSVExtractor("dummy.csv")

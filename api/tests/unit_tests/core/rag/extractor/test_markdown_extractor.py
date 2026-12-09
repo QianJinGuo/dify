@@ -141,6 +141,29 @@ after
         with pytest.raises(RuntimeError, match="Error loading dummy_path"):
             extractor.parse_tups("dummy_path")
 
+    def test_extract_raises_when_all_detected_encodings_fail(self, tmp_path: Path) -> None:
+        # >1MB ASCII head makes detection sample as ASCII while the GBK tail cannot be decoded with it.
+        markdown_file = tmp_path / "mixed.md"
+        head = ("# Documentation\n\nThis is a long English document. " * 30000).encode("ascii")
+        tail = "\n\n附录：中文说明，北京今天晴天。\n".encode("gbk")
+        markdown_file.write_bytes(head + tail)
+        assert markdown_file.stat().st_size > 1024 * 1024
+
+        extractor = MarkdownExtractor(file_path=str(markdown_file), encoding="utf-8", autodetect_encoding=True)
+
+        with pytest.raises(RuntimeError, match="all detected encodings failed"):
+            extractor.extract()
+
+    def test_extract_autodetects_gbk_file(self, tmp_path: Path) -> None:
+        markdown_file = tmp_path / "chinese.md"
+        content = "# 标题\n\n这是一段中文内容，用于验证编码自动检测。\n" * 100
+        markdown_file.write_bytes(content.encode("gbk"))
+
+        extractor = MarkdownExtractor(file_path=str(markdown_file), encoding="utf-8", autodetect_encoding=True)
+        documents = extractor.extract()
+
+        assert "这是一段中文内容" in "\n".join(document.page_content for document in documents)
+
     def test_parse_tups_other_exceptions_are_wrapped(self, monkeypatch: pytest.MonkeyPatch):
         extractor = MarkdownExtractor(file_path="dummy_path")
 
