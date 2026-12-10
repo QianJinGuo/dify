@@ -1,5 +1,5 @@
 import types
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec, patch, sentinel
 
@@ -23,18 +23,22 @@ from core.workflow.node_factory import DifyNodeFactory, get_node_type_classes_ma
 from core.workflow.node_runtime import DifyPreparedLLM
 from core.workflow.nodes.knowledge_index import KNOWLEDGE_INDEX_NODE_TYPE
 from graphon.entities.base_node_data import BaseNodeData
-from graphon.enums import BuiltinNodeTypes, NodeExecutionType, NodeType
+from graphon.enums import BuiltinNodeTypes, NodeExecutionType, NodeType, WorkflowNodeExecutionStatus
 from graphon.graph import Graph
 from graphon.graph.validation import GraphValidationError
 from graphon.model_runtime.entities.common_entities import I18nObject
+from graphon.model_runtime.entities.llm_entities import LLMUsage
 from graphon.model_runtime.entities.model_entities import AIModelEntity, FetchFrom, ModelFeature, ModelType
 from graphon.model_runtime.model_providers.base.large_language_model import LargeLanguageModel
+from graphon.node_events import StreamCompletedEvent
 from graphon.nodes.base.node import Node
 from graphon.nodes.code.entities import CodeLanguage
 from graphon.nodes.llm.entities import LLMNodeData
 from graphon.nodes.llm.node import LLMNode
 from graphon.nodes.llm.runtime_protocols import LLMPollingCapableProtocol
 from graphon.nodes.parameter_extractor.entities import ParameterExtractorNodeData
+from graphon.nodes.tool.entities import ToolNodeData
+from graphon.nodes.tool_runtime_entities import ToolRuntimeHandle, ToolRuntimeMessage
 from graphon.nodes.variable_assigner.v1.node import (
     VariableAssignerNode as VariableAssignerV1,
 )
@@ -84,6 +88,46 @@ class DummyDocumentExtractorNode(DummyNode):
 
 def _knowledge_index_files() -> UploadFileCreator:
     return create_autospec(UploadFileCreator, instance=True)
+
+
+class RecordingToolRuntime:
+    """Tool runtime stub that records the tool configurations the tool node resolves with."""
+
+    def __init__(self) -> None:
+        self.configurations: dict[str, object] | None = None
+
+    def get_runtime(
+        self,
+        *,
+        node_id: str,
+        node_data: ToolNodeData,
+        variable_pool: VariablePool | None,
+        node_execution_id: str | None = None,
+    ) -> ToolRuntimeHandle:
+        self.configurations = dict(node_data.tool_configurations)
+        return ToolRuntimeHandle(raw=object())
+
+    def get_runtime_parameters(self, *, tool_runtime: ToolRuntimeHandle) -> list[object]:
+        return []
+
+    def invoke(
+        self,
+        *,
+        tool_runtime: ToolRuntimeHandle,
+        tool_parameters: dict[str, object],
+        workflow_call_depth: int,
+        provider_name: str,
+    ) -> Generator[ToolRuntimeMessage]:
+        yield ToolRuntimeMessage(
+            type=ToolRuntimeMessage.MessageType.TEXT,
+            message=ToolRuntimeMessage.TextMessage(text="scraped"),
+        )
+
+    def get_usage(self, *, tool_runtime: ToolRuntimeHandle) -> LLMUsage:
+        return LLMUsage.empty_usage()
+
+    def build_file_reference(self, *, mapping: dict[str, object]) -> object:
+        return mapping
 
 
 class TestNodeFactoryCases:
@@ -915,6 +959,39 @@ class TestNodeFactoryCasesWorkflow:
             assert kwargs["runtime"] is sentinel.tool_runtime
             assert "tool_file_manager_factory" not in kwargs
             factory._bound_tool_file_manager_factory.assert_called_once_with()
+
+        def test_tool_node_with_null_tool_configuration_validates_and_runs(
+            self,
+            monkeypatch: pytest.MonkeyPatch,
+            factory: DifyNodeFactory,
+        ) -> None:
+            runtime = RecordingToolRuntime()
+            monkeypatch.setattr(factory, "_tool_runtime", runtime)
+            data: dict[str, object] = {
+                "type": BuiltinNodeTypes.TOOL,
+                "title": "Web Scraper",
+                "provider_id": "webscraper",
+                "provider_type": "builtin",
+                "provider_name": "webscraper",
+                "tool_name": "webscraper",
+                "tool_label": "Web Scraper",
+                "tool_parameters": {},
+                # The editor writes null when a numeric default such as "false" parses to NaN.
+                "tool_configurations": {"user_agent": "Mozilla/5.0", "generate_summary": None},
+            }
+
+            node = factory.create_node({"id": "tool-node", "data": data})
+
+            assert node.node_data.tool_configurations == {"user_agent": "Mozilla/5.0"}
+            assert data["tool_configurations"] == {"user_agent": "Mozilla/5.0", "generate_summary": None}
+
+            node.bind_execution_id("execution-id")
+            events = list(node._run())
+
+            completed = events[-1]
+            assert isinstance(completed, StreamCompletedEvent)
+            assert completed.node_run_result.status == WorkflowNodeExecutionStatus.SUCCEEDED
+            assert runtime.configurations == {"user_agent": "Mozilla/5.0"}
 
         def test_build_llm_compatible_node_init_kwargs_preserves_structured_output_switch(self, factory):
             node_data = LLMNodeData.model_validate(
