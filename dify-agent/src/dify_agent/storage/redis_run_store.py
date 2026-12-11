@@ -542,10 +542,51 @@ class RedisRunStore(RunEventSink):
                     return
             if not page.events:
                 break
+        record = await self._get_run_if_present(run_id)
+        if record is None:
+            return
+        if record.status != "running":
+            async for event in self._drain_events(run_id, cursor):
+                yield event
+            return
         while True:
             response = await self.redis.xread({run_events_key(self.prefix, run_id): cursor}, block=30_000, count=100)
             if not response:
+                record = await self._get_run_if_present(run_id)
+                if record is None:
+                    return
+                if record.status != "running":
+                    async for event in self._drain_events(run_id, cursor):
+                        yield event
+                    return
                 continue
+            for _stream_name, entries in response:
+                for raw_id, fields in entries:
+                    event = self._decode_event(run_id, raw_id, fields)
+                    if event.id is not None:
+                        cursor = event.id
+                    yield event
+                    if event.type in _TERMINAL_RUN_EVENT_TYPES:
+                        return
+
+    async def _get_run_if_present(self, run_id: str) -> RunRecord | None:
+        """Return the run record, or ``None`` once its retention window has ended."""
+        try:
+            return await self.get_run(run_id)
+        except RunNotFoundError:
+            return None
+
+    async def _drain_events(self, run_id: str, after: str) -> AsyncIterator[RunEvent]:
+        """Yield events already committed after ``after`` without blocking.
+
+        A terminal run admits no further appends, so once the stream is empty
+        the caller can stop.
+        """
+        cursor = after
+        while True:
+            response = await self.redis.xread({run_events_key(self.prefix, run_id): cursor}, count=100)
+            if not response:
+                return
             for _stream_name, entries in response:
                 for raw_id, fields in entries:
                     event = self._decode_event(run_id, raw_id, fields)
