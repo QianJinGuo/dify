@@ -6,6 +6,8 @@ exposes the schema and validates the result in Pydantic AI's retry pipeline.
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
@@ -37,6 +39,37 @@ _SCHEMA_MAP_KEYWORDS: Final[frozenset[str]] = frozenset(
     {"$defs", "definitions", "dependencies", "dependentSchemas", "patternProperties", "properties"}
 )
 _INVALID_JSON_POINTER_ESCAPE_RE: Final[re.Pattern[str]] = re.compile(r"~(?![01])")
+
+
+def _is_canonical_dify_file_reference(reference: object) -> bool:
+    prefix = "dify-file-ref:"
+    if not isinstance(reference, str) or not reference.startswith(prefix):
+        return False
+
+    # Match api/core/workflow/file_reference.py:is_canonical_file_reference.
+    encoded_payload = reference.removeprefix(prefix)
+    try:
+        payload = json.loads(base64.b64decode(encoded_payload.encode(), altchars=b"-_", validate=True))
+    except ValueError:
+        return False
+    record_id = payload.get("record_id") if isinstance(payload, dict) else None
+    return isinstance(record_id, str) and bool(record_id)
+
+
+def _validate_tool_file_references(value: object) -> None:
+    if isinstance(value, dict):
+        if value.get("transfer_method") == "tool_file" and not _is_canonical_dify_file_reference(
+            value.get("reference")
+        ):
+            raise PydanticCustomError(
+                "canonical_file_reference",
+                "tool_file reference must be a canonical Dify file reference",
+            )
+        for nested_value in value.values():
+            _validate_tool_file_references(nested_value)
+    elif isinstance(value, list):
+        for nested_value in value:
+            _validate_tool_file_references(nested_value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +168,7 @@ def _build_validated_output_type(
                 "Output does not match JSON Schema: {message}",
                 {"message": message},
             )
+        _validate_tool_file_references(value)
         return validated_output_type(value)
 
     @classmethod
