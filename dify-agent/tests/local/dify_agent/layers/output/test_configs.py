@@ -1,8 +1,9 @@
 import asyncio
+import base64
 
 import pytest
 from pydantic import JsonValue, TypeAdapter, ValidationError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.output import ToolOutput
 
@@ -24,6 +25,33 @@ def _json_schema() -> dict[str, JsonValue]:
         "required": ["title", "severity", "actions"],
         "additionalProperties": False,
     }
+
+
+def _file_output_schema() -> dict[str, JsonValue]:
+    return {
+        "type": "object",
+        "properties": {
+            "result_file": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["transfer_method", "reference"],
+                "properties": {
+                    "transfer_method": {"type": "string", "enum": ["tool_file"]},
+                    "reference": {
+                        "type": "string",
+                        "minLength": 1,
+                        "pattern": r"^dify-file-ref:eyJyZWNvcmRfaWQiOi[A-Za-z0-9_-]+={0,2}$",
+                    },
+                },
+            }
+        },
+        "required": ["result_file"],
+        "additionalProperties": False,
+    }
+
+
+def _file_output(reference: str) -> dict[str, JsonValue]:
+    return {"result_file": {"transfer_method": "tool_file", "reference": reference}}
 
 
 def _recursive_json_schema() -> dict[str, JsonValue]:
@@ -165,6 +193,57 @@ def test_output_layer_object_contract_rejects_invalid_output(invalid_output: Jso
     output_adapter = TypeAdapter(_validated_output_type(output_contract.output_type))
     with pytest.raises(ValidationError, match=message):
         _ = output_adapter.validate_python(invalid_output)
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "dify-file-ref:eyJyZWNvcmRfaWQiOiIwYjllNmMzYS01ZDJmLTRjMWUtOWE3Yi0zZjhlMmQxYzRiNWEifQ",
+        "dify-file-ref:eyJyZWNvcmRfaWQiOiAAAAA",
+        "dify-file-ref:" + base64.urlsafe_b64encode(b'{"record_id":"x').decode(),
+        "dify-file-ref:" + base64.urlsafe_b64encode(b'{"record_id":""}').decode(),
+    ],
+    ids=["missing-padding", "base64-decode-failure", "non-json-payload", "empty-record-id"],
+)
+def test_output_layer_rejects_noncanonical_tool_file_references(reference: str) -> None:
+    output_contract = _output(DifyOutputLayerConfig(json_schema=_file_output_schema()))
+    output_adapter = TypeAdapter(_validated_output_type(output_contract.output_type))
+
+    with pytest.raises(ValidationError):
+        _ = output_adapter.validate_python(_file_output(reference))
+
+
+def test_output_layer_retries_invalid_tool_file_reference_and_accepts_padded_reference() -> None:
+    reference = "dify-file-ref:eyJyZWNvcmRfaWQiOiIwYjllNmMzYS01ZDJmLTRjMWUtOWE3Yi0zZjhlMmQxYzRiNWEifQ=="
+    invalid_reference = reference.rstrip("=")
+    config = DifyOutputLayerConfig(json_schema=_file_output_schema())
+    output_contract = _output(config)
+    responses = [_file_output(invalid_reference), _file_output(reference)]
+    requests: list[list[ModelMessage]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests.append(messages)
+        assert any(tool.name == "final_output" for tool in info.output_tools)
+        return ModelResponse(parts=[ToolCallPart("final_output", responses[len(requests) - 1])])
+
+    agent = create_agent(
+        FunctionModel(model),
+        toolsets=[],
+        capabilities=[],
+        output_type=output_contract.output_type,
+    )
+    with asyncio.Runner():
+        result = agent.run_sync("Return the uploaded file reference.", deps=deps_for("output", config))
+
+    assert len(requests) == 2
+    retry_feedback = [
+        part
+        for message in requests[1]
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == "final_output"
+    ]
+    assert retry_feedback
+    assert result.output == _file_output(reference)
 
 
 def test_output_layer_rejects_non_defs_local_ref_in_direct_object_schema() -> None:
