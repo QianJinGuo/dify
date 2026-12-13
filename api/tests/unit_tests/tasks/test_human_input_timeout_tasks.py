@@ -7,8 +7,10 @@ from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql import ClauseElement
 
 import core.db.session_factory as session_factory_module
 from core.repositories.human_input_repository import HumanInputFormSubmissionRepository
@@ -486,3 +488,50 @@ def test_check_and_handle_human_input_timeouts_omits_global_filter_when_disabled
     global_timeout_handler.assert_not_called()
     sqlite_session.refresh(old_unexpired_form)
     assert old_unexpired_form.status == HumanInputFormStatus.WAITING
+
+
+def test_timeout_queries_cast_form_id_for_postgresql(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_task_database: None,
+    sqlite_engine: Engine,
+    sqlite_session: Session,
+) -> None:
+    """PostgreSQL rejects `varchar = uuid`, so the uuid side of each pause-reason join needs a cast."""
+    now = datetime(2025, 1, 1, 12, 0, 0)
+    run, pause, reason, form = _build_paused_run_with_terminal_form(
+        suffix="cast",
+        now=now,
+        status=HumanInputFormStatus.EXPIRED,
+    )
+    sqlite_session.add_all([run, pause, reason, form])
+    sqlite_session.commit()
+    monkeypatch.setattr(task_module.storage, "delete", lambda _key: None)
+    apply_config_overrides(monkeypatch, HUMAN_INPUT_GLOBAL_TIMEOUT_SECONDS=0)
+
+    executed: list[ClauseElement] = []
+
+    def capture_executed_statement(
+        _conn,
+        clauseelement: ClauseElement | str,
+        _multiparams,
+        _params,
+        _execution_options,
+    ) -> None:
+        if isinstance(clauseelement, ClauseElement):
+            executed.append(clauseelement)
+
+    event.listen(Engine, "before_execute", capture_executed_statement)
+    try:
+        task_module.check_and_handle_human_input_timeouts(limit=1)
+    finally:
+        event.remove(Engine, "before_execute", capture_executed_statement)
+
+    compiled = [" ".join(str(statement.compile(dialect=postgresql.dialect())).split()) for statement in executed]
+    global_timeout_join = next(sql for sql in compiled if "FROM human_input_forms JOIN workflow_pause_reasons" in sql)
+    terminal_pauses_join = next(sql for sql in compiled if "workflow_runs JOIN human_input_forms ON" in sql)
+
+    cast_form_id = "workflow_pause_reasons.form_id = CAST(human_input_forms.id AS VARCHAR)"
+    assert cast_form_id in global_timeout_join
+    assert cast_form_id in terminal_pauses_join
+    assert "CAST(workflow_pause_reasons.form_id AS UUID)" not in global_timeout_join
+    assert "CAST(workflow_pause_reasons.form_id AS UUID)" not in terminal_pauses_join
