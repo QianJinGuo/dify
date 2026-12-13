@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 
 import pytest
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -27,31 +28,67 @@ def _json_schema() -> dict[str, JsonValue]:
     }
 
 
+def _tool_file_mapping_schema() -> dict[str, JsonValue]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["transfer_method", "reference"],
+        "properties": {
+            "transfer_method": {"type": "string", "enum": ["tool_file"]},
+            "reference": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": r"^dify-file-ref:eyJyZWNvcmRfaWQiOi[A-Za-z0-9_-]+={0,2}$",
+            },
+        },
+    }
+
+
+def _file_mapping_schema() -> dict[str, JsonValue]:
+    return {
+        "anyOf": [
+            _tool_file_mapping_schema(),
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["transfer_method", "url"],
+                "properties": {
+                    "transfer_method": {"type": "string", "enum": ["remote_url"]},
+                    "url": {"type": "string", "minLength": 1},
+                },
+            },
+        ]
+    }
+
+
 def _file_output_schema() -> dict[str, JsonValue]:
     return {
         "type": "object",
-        "properties": {
-            "result_file": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["transfer_method", "reference"],
-                "properties": {
-                    "transfer_method": {"type": "string", "enum": ["tool_file"]},
-                    "reference": {
-                        "type": "string",
-                        "minLength": 1,
-                        "pattern": r"^dify-file-ref:eyJyZWNvcmRfaWQiOi[A-Za-z0-9_-]+={0,2}$",
-                    },
-                },
-            }
-        },
+        "properties": {"result_file": _file_mapping_schema()},
         "required": ["result_file"],
+        "additionalProperties": False,
+    }
+
+
+def _array_file_output_schema() -> dict[str, JsonValue]:
+    return {
+        "type": "object",
+        "properties": {"result_files": {"type": "array", "items": _file_mapping_schema()}},
+        "required": ["result_files"],
         "additionalProperties": False,
     }
 
 
 def _file_output(reference: str) -> dict[str, JsonValue]:
     return {"result_file": {"transfer_method": "tool_file", "reference": reference}}
+
+
+def _canonical_file_reference(record_id: str, *, storage_key: str | None = None) -> str:
+    payload = {"record_id": record_id}
+    if storage_key is not None:
+        payload["storage_key"] = storage_key
+    encoded_payload = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+    return f"dify-file-ref:{encoded_payload}"
 
 
 def _recursive_json_schema() -> dict[str, JsonValue]:
@@ -209,8 +246,75 @@ def test_output_layer_rejects_noncanonical_tool_file_references(reference: str) 
     output_contract = _output(DifyOutputLayerConfig(json_schema=_file_output_schema()))
     output_adapter = TypeAdapter(_validated_output_type(output_contract.output_type))
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="tool_file reference must be a canonical Dify file reference"):
         _ = output_adapter.validate_python(_file_output(reference))
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        _canonical_file_reference("xy"),
+        _canonical_file_reference("x"),
+        _canonical_file_reference("x", storage_key="uploads/result.pdf"),
+    ],
+    ids=["no-padding", "single-padding", "storage-key"],
+)
+def test_output_layer_accepts_canonical_tool_file_reference_variants(reference: str) -> None:
+    output_contract = _output(DifyOutputLayerConfig(json_schema=_file_output_schema()))
+    output_adapter = TypeAdapter(_validated_output_type(output_contract.output_type))
+
+    assert output_adapter.validate_python(_file_output(reference)) == _file_output(reference)
+
+
+def test_output_layer_accepts_remote_url_file_mapping() -> None:
+    output_contract = _output(DifyOutputLayerConfig(json_schema=_file_output_schema()))
+    output_adapter = TypeAdapter(_validated_output_type(output_contract.output_type))
+    output = {"result_file": {"transfer_method": "remote_url", "url": "https://example.com/result.pdf"}}
+
+    assert output_adapter.validate_python(output) == output
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"meta": {"transfer_method": "tool_file", "note": "doc example"}},
+        {"meta": {"nested": [{"transfer_method": "tool_file", "reference": "dify-file-ref:invalid"}]}},
+    ],
+    ids=["missing-reference", "invalid-reference-in-nested-array"],
+)
+def test_output_layer_does_not_validate_tool_file_markers_in_undeclared_object_output(output: JsonValue) -> None:
+    schema: dict[str, JsonValue] = {"type": "object", "properties": {"meta": {"type": "object"}}}
+    output_contract = _output(DifyOutputLayerConfig(json_schema=schema))
+    output_adapter = TypeAdapter(_validated_output_type(output_contract.output_type))
+
+    assert output_adapter.validate_python(output) == output
+
+
+def test_output_layer_rejects_noncanonical_tool_file_reference_in_array_item_with_path() -> None:
+    output_contract = _output(DifyOutputLayerConfig(json_schema=_array_file_output_schema()))
+    output_adapter = TypeAdapter(_validated_output_type(output_contract.output_type))
+    valid_reference = _canonical_file_reference("xy")
+    invalid_reference = "dify-file-ref:eyJyZWNvcmRfaWQiOiIwYjllNmMzYS01ZDJmLTRjMWUtOWE3Yi0zZjhlMmQxYzRiNWEifQ"
+    output = {
+        "result_files": [
+            {"transfer_method": "tool_file", "reference": valid_reference},
+            {"transfer_method": "tool_file", "reference": invalid_reference},
+        ]
+    }
+
+    with pytest.raises(
+        ValidationError,
+        match=r"tool_file reference must be a canonical Dify file reference at \$\.result_files\[1\]",
+    ):
+        _ = output_adapter.validate_python(output)
+
+
+def test_output_layer_uses_json_schema_error_for_wrong_file_value_shape() -> None:
+    output_contract = _output(DifyOutputLayerConfig(json_schema=_file_output_schema()))
+    output_adapter = TypeAdapter(_validated_output_type(output_contract.output_type))
+
+    with pytest.raises(ValidationError, match="Output does not match JSON Schema"):
+        _ = output_adapter.validate_python({"result_file": "not an object"})
 
 
 def test_output_layer_retries_invalid_tool_file_reference_and_accepts_padded_reference() -> None:
