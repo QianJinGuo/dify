@@ -56,20 +56,75 @@ def _is_canonical_dify_file_reference(reference: object) -> bool:
     return isinstance(record_id, str) and bool(record_id)
 
 
-def _validate_tool_file_references(value: object) -> None:
+def _is_tool_file_output_schema(schema: dict[str, JsonValue]) -> bool:
+    if schema.get("type") != "object":
+        return False
+
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return False
+
+    transfer_method = properties.get("transfer_method")
+    reference = properties.get("reference")
+    return (
+        isinstance(transfer_method, dict)
+        and transfer_method.get("enum") == ["tool_file"]
+        and isinstance(reference, dict)
+        and reference.get("type") == "string"
+        and isinstance(reference.get("pattern"), str)
+        and reference["pattern"].startswith("^dify-file-ref:")
+    )
+
+
+def _schema_matches_instance(
+    schema: dict[str, JsonValue],
+    value: object,
+    validator: JsonSchemaValidator,
+) -> bool:
+    return validator.evolve(schema=schema).is_valid(cast(JsonValue, value))
+
+
+def _validate_tool_file_references(
+    value: object,
+    schema: dict[str, JsonValue],
+    validator: JsonSchemaValidator,
+    *,
+    path: Sequence[object] = (),
+) -> None:
+    if _is_tool_file_output_schema(schema):
+        if isinstance(value, dict) and value.get("transfer_method") == "tool_file":
+            if not _is_canonical_dify_file_reference(value.get("reference")):
+                raise PydanticCustomError(
+                    "canonical_file_reference",
+                    "tool_file reference must be a canonical Dify file reference at {path}",
+                    {"path": _format_json_path(path)},
+                )
+        return
+
     if isinstance(value, dict):
-        if value.get("transfer_method") == "tool_file" and not _is_canonical_dify_file_reference(
-            value.get("reference")
-        ):
-            raise PydanticCustomError(
-                "canonical_file_reference",
-                "tool_file reference must be a canonical Dify file reference",
-            )
-        for nested_value in value.values():
-            _validate_tool_file_references(nested_value)
-    elif isinstance(value, list):
-        for nested_value in value:
-            _validate_tool_file_references(nested_value)
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            for name, property_schema in properties.items():
+                if name in value and isinstance(property_schema, dict):
+                    _validate_tool_file_references(value[name], property_schema, validator, path=(*path, name))
+
+    if isinstance(value, list):
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for index, item in enumerate(value):
+                _validate_tool_file_references(item, items_schema, validator, path=(*path, index))
+        elif isinstance(items_schema, list):
+            for index, item_schema in enumerate(items_schema[: len(value)]):
+                if isinstance(item_schema, dict):
+                    _validate_tool_file_references(value[index], item_schema, validator, path=(*path, index))
+
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        alternatives = schema.get(keyword)
+        if not isinstance(alternatives, list):
+            continue
+        for alternative in alternatives:
+            if isinstance(alternative, dict) and _schema_matches_instance(alternative, value, validator):
+                _validate_tool_file_references(value, alternative, validator, path=path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +223,7 @@ def _build_validated_output_type(
                 "Output does not match JSON Schema: {message}",
                 {"message": message},
             )
-        _validate_tool_file_references(value)
+        _validate_tool_file_references(value, exposed_schema, validator)
         return validated_output_type(value)
 
     @classmethod
